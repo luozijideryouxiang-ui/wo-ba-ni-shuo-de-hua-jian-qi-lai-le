@@ -1,0 +1,7 @@
+.DS_Store
+中文语音转写.app/
+Models/
+*.pyc
+__pycache__/
+build/
+.swiftpm/
