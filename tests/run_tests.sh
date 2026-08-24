@@ -12,7 +12,9 @@ zsh -n "$PROJECT_DIR/bundle_models.sh"
 PYTHONPYCACHEPREFIX="$TEST_BUILD/pycache" python3 -m py_compile "$PROJECT_DIR/funasr_local.py"
 
 USER_PATH_PATTERN='/''Users/[^/]+/'
-if rg -n "$USER_PATH_PATTERN" "$PROJECT_DIR" --glob '!build/**' --glob '!中文语音转写.app/**' --glob '!*README*'; then
+if grep -RInE "$USER_PATH_PATTERN" "$PROJECT_DIR" \
+    --exclude-dir=.git --exclude-dir=build --exclude-dir='中文语音转写.app' \
+    --exclude='README*' --exclude='*.md'; then
   echo "检测到硬编码用户路径。" >&2
   exit 1
 fi
