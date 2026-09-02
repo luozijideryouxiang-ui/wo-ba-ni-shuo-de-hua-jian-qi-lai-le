@@ -27,37 +27,45 @@ def main() -> int:
         return 2
 
     bundled_ffmpeg = Path(__file__).resolve().parent / "ffmpeg"
-    ffmpeg_temp = None
-    if bundled_ffmpeg.is_file() and os.access(bundled_ffmpeg, os.X_OK):
-        os.environ["PATH"] = f"{bundled_ffmpeg.parent}:{os.environ.get('PATH', '')}"
-    else:
-        try:
-            import imageio_ffmpeg
-            ffmpeg_temp = tempfile.TemporaryDirectory(prefix="chinese-transcriber-ffmpeg-")
-            Path(ffmpeg_temp.name, "ffmpeg").symlink_to(imageio_ffmpeg.get_ffmpeg_exe())
-            os.environ["PATH"] = f"{ffmpeg_temp.name}:{os.environ.get('PATH', '')}"
-        except (ImportError, OSError) as error:
-            print(f"无法准备 ffmpeg 解码器：{error}", file=sys.stderr)
-            return 1
-
+    result = None
     try:
-        from funasr import AutoModel
-    except ImportError:
-        print("Fun-ASR Nano 运行环境尚未准备。请在客户端选择 Fun-ASR Nano 后点击“准备运行环境”。", file=sys.stderr)
+        with tempfile.TemporaryDirectory(prefix="chinese-transcriber-ffmpeg-") as ffmpeg_shim:
+            if bundled_ffmpeg.is_file() and os.access(bundled_ffmpeg, os.X_OK):
+                os.environ["PATH"] = f"{bundled_ffmpeg.parent}:{os.environ.get('PATH', '')}"
+            else:
+                try:
+                    import imageio_ffmpeg
+                    Path(ffmpeg_shim, "ffmpeg").symlink_to(imageio_ffmpeg.get_ffmpeg_exe())
+                    os.environ["PATH"] = f"{ffmpeg_shim}:{os.environ.get('PATH', '')}"
+                except (ImportError, OSError) as error:
+                    print(f"无法准备 ffmpeg 解码器：{error}", file=sys.stderr)
+                    return 1
+
+            try:
+                from funasr import AutoModel
+            except ImportError:
+                print("Fun-ASR Nano 运行环境尚未准备。请在客户端选择 Fun-ASR Nano 后点击“准备运行环境”。", file=sys.stderr)
+                return 1
+
+            # CPU is the compatible default on Apple Silicon for the official PyTorch runtime.
+            model = AutoModel(
+                model=os.environ.get("FUNASR_MODEL_DIR", "FunAudioLLM/Fun-ASR-Nano-2512"),
+                vad_model=os.environ.get("FUNASR_VAD_MODEL_DIR", "fsmn-vad"),
+                vad_kwargs={"max_single_segment_time": 30000},
+                device="cpu",
+                disable_update=True,
+            )
+            generate_kwargs = {"input": [args.input], "cache": {}, "batch_size_s": 60}
+            if args.language:
+                generate_kwargs["language"] = args.language
+            result = model.generate(**generate_kwargs)
+    except KeyboardInterrupt:
+        print("已手动中断转写。", file=sys.stderr)
+        return 130
+    except Exception as error:
+        print(f"转写失败：{type(error).__name__}: {error}", file=sys.stderr)
         return 1
 
-    # CPU is the compatible default on Apple Silicon for the official PyTorch runtime.
-    model = AutoModel(
-        model=os.environ.get("FUNASR_MODEL_DIR", "FunAudioLLM/Fun-ASR-Nano-2512"),
-        vad_model=os.environ.get("FUNASR_VAD_MODEL_DIR", "fsmn-vad"),
-        vad_kwargs={"max_single_segment_time": 30000},
-        device="cpu",
-        disable_update=True,
-    )
-    generate_kwargs = {"input": [args.input], "cache": {}, "batch_size_s": 0}
-    if args.language:
-        generate_kwargs["language"] = args.language
-    result = model.generate(**generate_kwargs)
     if not result:
         print("模型未返回识别结果。", file=sys.stderr)
         return 1
@@ -66,10 +74,7 @@ def main() -> int:
     destination.mkdir(parents=True, exist_ok=True)
     output_file = destination / f"{Path(args.input).stem}.txt"
     output_file.write_text(text + "\n", encoding="utf-8")
-    print(text)
-    print(f"\nWritten: {output_file}", file=sys.stderr)
-    if ffmpeg_temp is not None:
-        ffmpeg_temp.cleanup()
+    print(f"Written: {output_file}", file=sys.stderr)
     return 0
 
 

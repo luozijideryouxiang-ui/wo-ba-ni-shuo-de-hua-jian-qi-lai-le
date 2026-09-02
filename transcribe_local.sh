@@ -1,6 +1,11 @@
 #!/bin/zsh
 set -euo pipefail
 
+if [[ $# -lt 1 ]]; then
+  echo "用法：transcribe_local.sh 输入文件 [--fast] [--language 语言] [--format txt|srt|vtt|json|tsv] [--output 目录]" >&2
+  exit 2
+fi
+
 CLI="${QWEN_ASR_RUNTIME:-}/bin/mlx-qwen3-asr"
 [[ -x "$CLI" ]] || CLI="$(command -v mlx-qwen3-asr || true)"
 if [[ -z "$CLI" ]]; then
@@ -42,7 +47,11 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$OUTPUT" ]] || OUTPUT="$(dirname "$INPUT")"
 case "$FORMAT" in txt|srt|vtt|json|tsv) ;; *) echo "不支持的格式：$FORMAT" >&2; exit 2 ;; esac
-if [[ "$MODEL" == /* && ! -f "$MODEL/config.json" ]]; then
+if [[ "$MODEL" != /* ]]; then
+  echo "未找到本地 Qwen 模型目录（$MODEL）。请先在客户端点击“一键安装/修复当前模型”。" >&2
+  exit 1
+fi
+if [[ ! -f "$MODEL/config.json" ]]; then
   echo "Qwen 模型目录不完整：$MODEL" >&2
   exit 1
 fi

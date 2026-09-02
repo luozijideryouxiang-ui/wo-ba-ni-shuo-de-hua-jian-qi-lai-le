@@ -17,6 +17,36 @@ func transcriptionTextForMetrics(_ rawText: String, format: String) -> String {
     }.joined(separator: "\n")
 }
 
+enum OperationWatchdog {
+    static let installSeconds: TimeInterval = 300
+    static let transcriptionSeconds: TimeInterval = 600
+    static let checkInterval: TimeInterval = 5
+}
+
+final class ProcessActivityTracker {
+    private let lock = NSLock()
+    private var lastOutputAt = Date()
+    private var watchdogFired = false
+
+    func touch() {
+        lock.lock(); lastOutputAt = Date(); lock.unlock()
+    }
+
+    var idleSeconds: TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return Date().timeIntervalSince(lastOutputAt)
+    }
+
+    func markWatchdogFired() {
+        lock.lock(); watchdogFired = true; lock.unlock()
+    }
+
+    var didFireWatchdog: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return watchdogFired
+    }
+}
+
 enum ASREngine: String, CaseIterable, Identifiable {
     case qwen17 = "qwen-1.7"
     case qwen06 = "qwen-0.6"
@@ -85,6 +115,7 @@ struct ChineseTranscriberApp: App {
 #endif
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var inputURL: URL?
     @State private var outputDirectory = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0]
     @State private var engine: ASREngine = .qwen17
@@ -104,6 +135,9 @@ struct ContentView: View {
     @State private var speedReadInFlight = false
     @State private var progressScanTail = ""
     @State private var tracksCharacterSpeed = false
+    @State private var isImportingFile = false
+    @State private var watchdogTimer: Timer?
+    @State private var isModelReady = false
 
     private let acceptedExtensions = [
         "mp3", "m4a", "wav", "aac", "flac", "ogg", "opus", "aiff", "aif", "caf", "wma", "amr",
@@ -126,8 +160,8 @@ struct ContentView: View {
                 }.frame(width: 300).disabled(isRunning)
                 Button("一键安装/修复当前模型", action: installSelectedModel)
                     .disabled(isRunning)
-                Text(modelReady ? "已就绪" : "未安装完整")
-                    .font(.caption).foregroundStyle(modelReady ? .green : .orange)
+                Text(isModelReady ? "已就绪" : "未安装完整")
+                    .font(.caption).foregroundStyle(isModelReady ? .green : .orange)
             }
 
             HStack {
@@ -176,7 +210,7 @@ struct ContentView: View {
             HStack {
                 Button(isRunning ? "处理中…" : "开始转写", action: transcribe)
                     .buttonStyle(.borderedProminent)
-                    .disabled(inputURL == nil || isRunning || !modelReady)
+                    .disabled(inputURL == nil || isRunning || !isModelReady)
                 if isRunning { Button("取消", role: .destructive, action: cancelCurrentOperation) }
                 Button("打开输出目录") { NSWorkspace.shared.open(outputDirectory) }
             }
@@ -207,7 +241,14 @@ struct ContentView: View {
             }.padding(10).background(Color(nsColor: .textBackgroundColor))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
         }.padding(24)
-            .onAppear(perform: cleanupStaleInputCache)
+            .onAppear {
+                cleanupStaleInputCache()
+                refreshModelReadiness()
+            }
+            .onChange(of: format) { _ in refreshModelReadiness() }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active { refreshModelReadiness() }
+            }
             .onDisappear {
                 if isRunning { cancelCurrentOperation() }
                 removeCachedInput(inputURL)
@@ -222,24 +263,25 @@ struct ContentView: View {
         engine = newEngine
         if !newEngine.supportsSubtitles { format = "txt" }
         if !RecognitionLanguage.supported(by: newEngine).contains(language) { language = .automatic }
+        refreshModelReadiness()
     }
 
-    private var modelReady: Bool {
+    private func refreshModelReadiness() {
         let fm = FileManager.default
         switch engine {
         case .qwen17:
-            return fm.isExecutableFile(atPath: supportDirectory.appendingPathComponent("Runtimes/qwen/bin/mlx-qwen3-asr").path)
+            isModelReady = fm.isExecutableFile(atPath: supportDirectory.appendingPathComponent("Runtimes/qwen/bin/mlx-qwen3-asr").path)
                 && qwenSnapshotReady(at: supportDirectory.appendingPathComponent("Models/Qwen3-ASR-1.7B"))
                 && (format == "txt" || qwenSnapshotReady(at: supportDirectory.appendingPathComponent("Models/Qwen3-ForcedAligner-0.6B")))
         case .qwen06:
-            return fm.isExecutableFile(atPath: supportDirectory.appendingPathComponent("Runtimes/qwen/bin/mlx-qwen3-asr").path)
+            isModelReady = fm.isExecutableFile(atPath: supportDirectory.appendingPathComponent("Runtimes/qwen/bin/mlx-qwen3-asr").path)
                 && qwenSnapshotReady(at: supportDirectory.appendingPathComponent("Models/Qwen3-ASR-0.6B"))
                 && (format == "txt" || qwenSnapshotReady(at: supportDirectory.appendingPathComponent("Models/Qwen3-ForcedAligner-0.6B")))
         case .funASR:
             let bundled = Bundle.main.resourceURL?.appendingPathComponent("Models/Fun-ASR-Nano")
             let installed = supportDirectory.appendingPathComponent("Models/Fun-ASR-Nano")
             let vad = supportDirectory.appendingPathComponent("Models/fsmn-vad")
-            return fm.isExecutableFile(atPath: supportDirectory.appendingPathComponent("Runtimes/funasr/bin/python").path)
+            isModelReady = fm.isExecutableFile(atPath: supportDirectory.appendingPathComponent("Runtimes/funasr/bin/python").path)
                 && (bundled.map(funSnapshotReady) == true || funSnapshotReady(installed))
                 && vadSnapshotReady(vad)
         }
@@ -304,7 +346,11 @@ struct ContentView: View {
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
         guard !isRunning, let provider = providers.first else { return false }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
+            guard error == nil else {
+                DispatchQueue.main.async { status = "无法读取拖入的文件，请改用“选择文件”或“粘贴文件”导入。" }
+                return
+            }
             let url: URL?
             if let itemURL = item as? URL {
                 url = itemURL
@@ -315,7 +361,10 @@ struct ContentView: View {
             } else {
                 url = nil
             }
-            guard let url else { return }
+            guard let url else {
+                DispatchQueue.main.async { status = "无法读取拖入的文件，请改用“选择文件”或“粘贴文件”导入。" }
+                return
+            }
             DispatchQueue.main.async { accept(url) }
         }
         return true
@@ -325,13 +374,28 @@ struct ContentView: View {
         guard acceptedExtensions.contains(url.pathExtension.lowercased()) else {
             status = "不支持 .\(url.pathExtension)；请选择音频或视频文件。"; return
         }
-        do {
-            let stableURL = try cacheInputFile(url)
-            removeCachedInput(inputURL)
-            inputURL = stableURL; status = "已导入：\(url.lastPathComponent)"
-            log = ""; progress = 0; characterSpeed = nil; tracksCharacterSpeed = false
-            loadMediaDuration(stableURL)
-        } catch { status = "无法保存输入文件：\(error.localizedDescription)" }
+        guard !isImportingFile else {
+            status = "正在导入上一个文件，请稍候…"; return
+        }
+        isImportingFile = true
+        status = "正在复制导入：\(url.lastPathComponent)…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let stableURL = try cacheInputFile(url)
+                DispatchQueue.main.async {
+                    removeCachedInput(inputURL)
+                    inputURL = stableURL; status = "已导入：\(url.lastPathComponent)"
+                    log = ""; progress = 0; characterSpeed = nil; tracksCharacterSpeed = false
+                    isImportingFile = false
+                    loadMediaDuration(stableURL)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    isImportingFile = false
+                    status = "无法保存输入文件：\(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     private func cacheInputFile(_ source: URL) throws -> URL {
@@ -438,7 +502,7 @@ struct ContentView: View {
                 environment["QWEN_ALIGNER_DIR"] = support.appendingPathComponent("Models/Qwen3-ForcedAligner-0.6B").path
             }
             task.environment = environment
-            runTask(task, startedAt: startedAt) { success in
+            runTask(makeGroupLeader(task), startedAt: startedAt, idleTimeout: OperationWatchdog.transcriptionSeconds) { success in
                 guard success else {
                     try? FileManager.default.removeItem(at: stagingDirectory)
                     return "转写失败，请查看下方日志。"
@@ -472,7 +536,7 @@ struct ContentView: View {
                 environment["BUNDLED_FUN_MODEL_DIR"] = bundled.path
             }
             task.environment = environment
-            runTask(task, startedAt: startedAt) { $0 ? "模型安装完成，可以开始转写。" : "模型安装失败，请查看日志后重试。" }
+            runTask(makeGroupLeader(task), startedAt: startedAt, idleTimeout: OperationWatchdog.installSeconds) { $0 ? "模型安装完成，可以开始转写。" : "模型安装失败，请查看日志后重试。" }
         }
     }
 
@@ -482,7 +546,7 @@ struct ContentView: View {
         guard let command = parts.first?.lowercased() else { return }
         switch command {
         case "help": appendLog("可用命令：help、status、install qwen-1.7、install qwen-0.6、install funasr\n")
-        case "status": appendLog("当前模型：\(engine.title)，状态：\(modelReady ? "已就绪" : "未安装完整")\n")
+        case "status": appendLog("当前模型：\(engine.title)，状态：\(isModelReady ? "已就绪" : "未安装完整")\n")
         case "install" where parts.count == 2:
             guard let target = ASREngine(rawValue: parts[1].lowercased()) else { appendLog("未知模型：\(parts[1])\n"); return }
             changeEngine(target); installModel(target)
@@ -501,49 +565,96 @@ struct ContentView: View {
         }
     }
 
-    private func runTask(_ task: Process, startedAt: Date, completionMessage: @escaping (Bool) -> String) {
+    private func makeGroupLeader(_ specification: Process) -> Process {
+        let wrapper = Process()
+        wrapper.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        wrapper.arguments = [
+            "-e", #"setpgrp(0, 0); exec @ARGV or die "exec failed\n""#,
+            "--", specification.executableURL!.path
+        ] + (specification.arguments ?? [])
+        wrapper.environment = specification.environment
+        return wrapper
+    }
+
+    private func runTask(_ task: Process, startedAt: Date, idleTimeout: TimeInterval, completionMessage: @escaping (Bool) -> String) {
         let pipe = Pipe(); task.standardOutput = pipe; task.standardError = pipe
+        let activity = ProcessActivityTracker()
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData; guard !data.isEmpty else { return }
+            activity.touch()
             let message = String(decoding: data, as: UTF8.self)
             DispatchQueue.main.async { appendLog(message); updateProgress(from: message) }
         }
         do {
             try task.run()
             DispatchQueue.main.sync { currentTask = task }
+            scheduleWatchdog(task: task, activity: activity, idleTimeout: idleTimeout)
             task.waitUntilExit(); pipe.fileHandleForReading.readabilityHandler = nil
             let tail = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             DispatchQueue.main.async {
+                stopWatchdog()
                 appendLog(tail); updateProgress(from: tail); elapsedSeconds = Date().timeIntervalSince(startedAt)
-                let success = task.terminationStatus == 0 && !cancelRequested
+                let timedOut = activity.didFireWatchdog
+                let success = task.terminationStatus == 0 && !cancelRequested && !timedOut
                 if success { progress = 1 }
-                status = cancelRequested ? "操作已取消。" : completionMessage(success)
+                status = cancelRequested ? "操作已取消。"
+                    : timedOut ? "任务超过 \(Int(idleTimeout)) 秒没有新输出，已自动终止。请查看日志后重试。"
+                    : completionMessage(success)
+                refreshModelReadiness()
                 endOperation()
             }
         } catch {
             DispatchQueue.main.async {
                 appendLog("无法启动任务：\(error.localizedDescription)\n")
                 status = completionMessage(false)
+                refreshModelReadiness()
                 endOperation()
             }
         }
+    }
+
+    private func scheduleWatchdog(task: Process, activity: ProcessActivityTracker, idleTimeout: TimeInterval) {
+        DispatchQueue.main.async {
+            watchdogTimer?.invalidate()
+            watchdogTimer = Timer.scheduledTimer(withTimeInterval: OperationWatchdog.checkInterval, repeats: true) { _ in
+                guard task.isRunning, activity.idleSeconds >= idleTimeout else { return }
+                activity.markWatchdogFired()
+                appendLog("\n超过 \(Int(idleTimeout)) 秒没有新输出，判定任务僵死并终止。\n")
+                let stalledTask = task
+                DispatchQueue.global(qos: .utility).async { terminateTaskTree(stalledTask) }
+            }
+        }
+    }
+
+    private func stopWatchdog() {
+        watchdogTimer?.invalidate(); watchdogTimer = nil
+    }
+
+    private func terminateTaskTree(_ task: Process) {
+        let pid = task.processIdentifier
+        if pid > 0, getpgid(pid) == pid {
+            killpg(pid, SIGTERM)
+        }
+        if task.isRunning {
+            let childKiller = Process()
+            childKiller.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            childKiller.arguments = ["-TERM", "-P", String(pid)]
+            try? childKiller.run(); childKiller.waitUntilExit()
+        }
+        if task.isRunning { task.terminate() }
     }
 
     private func cancelCurrentOperation() {
         cancelRequested = true; status = "正在取消…"
         guard let task = currentTask else { return }
         DispatchQueue.global(qos: .utility).async {
-            if task.isRunning {
-                let childKiller = Process()
-                childKiller.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-                childKiller.arguments = ["-TERM", "-P", String(task.processIdentifier)]
-                try? childKiller.run(); childKiller.waitUntilExit()
-            }
-            if task.isRunning { task.terminate() }
+            terminateTaskTree(task)
         }
     }
     private func endOperation() {
-        elapsedTimer?.invalidate(); elapsedTimer = nil; currentTask = nil; speedReadInFlight = false; isRunning = false
+        elapsedTimer?.invalidate(); elapsedTimer = nil
+        watchdogTimer?.invalidate(); watchdogTimer = nil
+        currentTask = nil; speedReadInFlight = false; isRunning = false
     }
     private func finishWithLaunchError(_ message: String) { DispatchQueue.main.async { status = message; endOperation() } }
 
@@ -559,7 +670,7 @@ struct ContentView: View {
         if let match = regex?.matches(in: scanText, range: NSRange(scanText.startIndex..., in: scanText)).last,
            let a = Range(match.range(at: 1), in: scanText), let b = Range(match.range(at: 2), in: scanText),
            let current = Double(scanText[a]), let total = Double(scanText[b]), total > 0 {
-            progress = min(1, current / total)
+            progress = min(1, max(progress, current / total))
             return
         }
         let percentRegex = try? NSRegularExpression(pattern: "(?:^|\\r|\\n)\\s*(\\d{1,3})%\\|")
@@ -621,6 +732,10 @@ struct ContentView: View {
     }
 
     private func durationText(_ seconds: Double) -> String {
-        String(format: "%02d:%02d", Int(seconds) / 60, Int(seconds) % 60)
+        let total = Int(seconds)
+        let hours = total / 3600, minutes = (total % 3600) / 60, secs = total % 60
+        return hours > 0
+            ? String(format: "%d:%02d:%02d", hours, minutes, secs)
+            : String(format: "%02d:%02d", minutes, secs)
     }
 }

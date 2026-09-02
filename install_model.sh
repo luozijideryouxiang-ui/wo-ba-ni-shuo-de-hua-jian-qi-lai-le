@@ -22,6 +22,7 @@ select_python() {
     fi
   done
   echo "需要 Python 3.10–3.12 才能安装模型运行时。" >&2
+  echo "可执行 brew install python@3.12 安装，或从 https://www.python.org/downloads/macos/ 下载后重试。" >&2
   exit 1
 }
 
@@ -32,26 +33,11 @@ case "$ENGINE" in
   *) echo "不支持的模型：$ENGINE" >&2; exit 2 ;;
 esac
 
-mkdir -p "$RUNTIME_DIR" "$MODEL_DIR"
-[[ -x "$RUNTIME_DIR/bin/python" ]] || "$PYTHON_SOURCE" -m venv "$RUNTIME_DIR"
 RUNTIME_PYTHON="$RUNTIME_DIR/bin/python"
-"$RUNTIME_PYTHON" -m ensurepip --upgrade
-"$RUNTIME_PYTHON" -m pip install --upgrade pip
+PIP_FLAGS=(--retries 5 --timeout 60)
 
-if [[ "$ENGINE" == qwen-* ]]; then
-  "$RUNTIME_PYTHON" -m pip install --upgrade 'mlx-qwen3-asr==0.3.5' imageio-ffmpeg huggingface_hub
-  if [[ "$ENGINE" == "qwen-1.7" ]]; then
-    MODEL_ID="Qwen/Qwen3-ASR-1.7B"; MODEL_TARGET="$MODEL_DIR/Qwen3-ASR-1.7B"
-  else
-    MODEL_ID="Qwen/Qwen3-ASR-0.6B"; MODEL_TARGET="$MODEL_DIR/Qwen3-ASR-0.6B"
-  fi
-  HF_HUB_DISABLE_XET=1 "$RUNTIME_PYTHON" - "$MODEL_ID" "$MODEL_TARGET" "$MODEL_DIR/Qwen3-ForcedAligner-0.6B" <<'PY'
-from huggingface_hub import snapshot_download
-import sys
-snapshot_download(sys.argv[1], local_dir=sys.argv[2])
-snapshot_download("Qwen/Qwen3-ForcedAligner-0.6B", local_dir=sys.argv[3])
-PY
-  "$RUNTIME_PYTHON" - "$MODEL_TARGET" "$MODEL_DIR/Qwen3-ForcedAligner-0.6B" <<'PY'
+validate_qwen_models() {
+  "$PYTHON_SOURCE" - "$@" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -80,26 +66,10 @@ def validate(directory_name):
 for path in sys.argv[1:]:
     validate(path)
 PY
-else
-  "$RUNTIME_PYTHON" -m pip install --upgrade 'funasr==1.3.22' 'modelscope>=1.38,<2' torch torchaudio imageio-ffmpeg
-  FUN_TARGET="$MODEL_DIR/Fun-ASR-Nano"
-  if [[ -n "${BUNDLED_FUN_MODEL_DIR:-}" && -f "$BUNDLED_FUN_MODEL_DIR/model.pt" && -f "$BUNDLED_FUN_MODEL_DIR/config.yaml" && -f "$BUNDLED_FUN_MODEL_DIR/multilingual.tiktoken" ]]; then
-    echo "检测到应用内置 Fun-ASR Nano，跳过主模型下载。"
-    FUN_SOURCE="$BUNDLED_FUN_MODEL_DIR"
-  else
-    "$RUNTIME_PYTHON" - "$FUN_TARGET" <<'PY'
-from modelscope import snapshot_download
-import sys
-snapshot_download("FunAudioLLM/Fun-ASR-Nano-2512", local_dir=sys.argv[1])
-PY
-    FUN_SOURCE="$FUN_TARGET"
-  fi
-  "$RUNTIME_PYTHON" - "$MODEL_DIR/fsmn-vad" <<'PY'
-from modelscope import snapshot_download
-import sys
-snapshot_download("iic/speech_fsmn_vad_zh-cn-16k-common-pytorch", local_dir=sys.argv[1])
-PY
-  "$RUNTIME_PYTHON" - "$FUN_SOURCE" "$MODEL_DIR/fsmn-vad" <<'PY'
+}
+
+validate_fun_models() {
+  "$PYTHON_SOURCE" - "$@" <<'PY'
 import sys
 from pathlib import Path
 
@@ -112,6 +82,138 @@ if not (main / "model.pt").is_file() or (main / "model.pt").stat().st_size < 100
 if not (vad / "config.yaml").is_file() or not (vad / "model.pt").is_file() or (vad / "model.pt").stat().st_size < 100_000:
     raise SystemExit("VAD 模型不完整。")
 PY
+}
+
+packages_ready() {
+  case "$ENGINE" in
+    qwen-*) "$RUNTIME_PYTHON" -c 'import mlx_qwen3_asr, huggingface_hub, imageio_ffmpeg' >/dev/null 2>&1 ;;
+    funasr) "$RUNTIME_PYTHON" -c 'import funasr, torch, torchaudio, imageio_ffmpeg' >/dev/null 2>&1 ;;
+  esac
+}
+
+fun_main_model_dir() {
+  if [[ -n "${BUNDLED_FUN_MODEL_DIR:-}" && -f "$BUNDLED_FUN_MODEL_DIR/model.pt" && -f "$BUNDLED_FUN_MODEL_DIR/config.yaml" && -f "$BUNDLED_FUN_MODEL_DIR/multilingual.tiktoken" ]]; then
+    echo "$BUNDLED_FUN_MODEL_DIR"
+  else
+    echo "$MODEL_DIR/Fun-ASR-Nano"
+  fi
+}
+
+models_ready() {
+  case "$ENGINE" in
+    qwen-1.7) validate_qwen_models "$MODEL_DIR/Qwen3-ASR-1.7B" "$MODEL_DIR/Qwen3-ForcedAligner-0.6B" >/dev/null 2>&1 ;;
+    qwen-0.6) validate_qwen_models "$MODEL_DIR/Qwen3-ASR-0.6B" "$MODEL_DIR/Qwen3-ForcedAligner-0.6B" >/dev/null 2>&1 ;;
+    funasr) validate_fun_models "$(fun_main_model_dir)" "$MODEL_DIR/fsmn-vad" >/dev/null 2>&1 ;;
+  esac
+}
+
+if packages_ready && models_ready; then
+  echo "$ENGINE 模型与运行环境已就绪，无需重复安装。"
+  exit 0
+fi
+
+mkdir -p "$RUNTIME_DIR" "$MODEL_DIR"
+VENV_CREATED=0
+[[ -x "$RUNTIME_PYTHON" ]] || { "$PYTHON_SOURCE" -m venv "$RUNTIME_DIR"; VENV_CREATED=1; }
+if [[ $VENV_CREATED -eq 1 ]] || ! "$RUNTIME_PYTHON" -c 'import pip' >/dev/null 2>&1; then
+  "$RUNTIME_PYTHON" -m ensurepip --upgrade
+fi
+PIP_MAJOR="$("$RUNTIME_PYTHON" -m pip --version 2>/dev/null | awk '{print $2}' | cut -d. -f1 || true)"
+if [[ ! "$PIP_MAJOR" =~ ^[0-9]+$ ]] || (( PIP_MAJOR < 23 )); then
+  "$RUNTIME_PYTHON" -m pip install "${PIP_FLAGS[@]}" --upgrade pip
+fi
+
+require_free_space() {
+  local required_mb=$1 free_mb
+  free_mb="$(df -k "$MODEL_DIR" | awk 'NR==2 {print int($4/1024)}')"
+  if [[ ! "$free_mb" =~ ^[0-9]+$ ]] || (( free_mb < required_mb )); then
+    echo "目标磁盘剩余空间不足：本次安装约需 ${required_mb}MB，当前仅剩 ${free_mb:-未知}MB，请清理后重试。" >&2
+    exit 1
+  fi
+}
+
+download_failed_hint() {
+  echo "模型下载失败：请检查网络连接后重试；已下载的部分支持续传，不会从头开始。" >&2
+}
+
+if [[ "$ENGINE" == qwen-* ]]; then
+  require_free_space 8500
+  if ! packages_ready; then
+    "$RUNTIME_PYTHON" -m pip install "${PIP_FLAGS[@]}" --upgrade 'mlx-qwen3-asr==0.3.5' 'huggingface_hub==1.24.0' 'imageio-ffmpeg==0.6.0'
+  fi
+  if [[ "$ENGINE" == "qwen-1.7" ]]; then
+    MODEL_ID="Qwen/Qwen3-ASR-1.7B"; MODEL_REVISION="7278e1e70fe206f11671096ffdd38061171dd6e5"; MODEL_TARGET="$MODEL_DIR/Qwen3-ASR-1.7B"
+  else
+    MODEL_ID="Qwen/Qwen3-ASR-0.6B"; MODEL_REVISION="5eb144179a02acc5e5ba31e748d22b0cf3e303b0"; MODEL_TARGET="$MODEL_DIR/Qwen3-ASR-0.6B"
+  fi
+  ALIGNER_ID="Qwen/Qwen3-ForcedAligner-0.6B"; ALIGNER_REVISION="c7cbfc2048c462b0d63a45797104fc9db3ad62b7"; ALIGNER_TARGET="$MODEL_DIR/Qwen3-ForcedAligner-0.6B"
+  if ! HF_HUB_DISABLE_XET=1 "$RUNTIME_PYTHON" - \
+      "$MODEL_ID" "$MODEL_REVISION" "$MODEL_TARGET" "$ALIGNER_ID" "$ALIGNER_REVISION" "$ALIGNER_TARGET" <<'PY'
+from huggingface_hub import snapshot_download
+import sys
+import time
+
+def fetch(repo_id, revision, local_dir):
+    try:
+        snapshot_download(repo_id, revision=revision, local_dir=local_dir)
+    except Exception:
+        print("下载中断，正在重试（第 2/2 次）……已下载的部分支持续传。", file=sys.stderr)
+        time.sleep(2)
+        snapshot_download(repo_id, revision=revision, local_dir=local_dir)
+
+main_id, main_rev, main_dir, aligner_id, aligner_rev, aligner_dir = sys.argv[1:7]
+fetch(main_id, main_rev, main_dir)
+fetch(aligner_id, aligner_rev, aligner_dir)
+PY
+  then
+    download_failed_hint
+    exit 1
+  fi
+  validate_qwen_models "$MODEL_TARGET" "$ALIGNER_TARGET"
+else
+  require_free_space 6000
+  if ! packages_ready; then
+    "$RUNTIME_PYTHON" -m pip install "${PIP_FLAGS[@]}" --upgrade 'funasr==1.3.22' 'modelscope>=1.38,<2' 'torch==2.13.0' 'torchaudio==2.11.0' 'imageio-ffmpeg==0.6.0'
+  fi
+  FUN_TARGET="$MODEL_DIR/Fun-ASR-Nano"
+  FUN_SOURCE="$(fun_main_model_dir)"
+  if [[ -n "${BUNDLED_FUN_MODEL_DIR:-}" && "$FUN_SOURCE" == "$BUNDLED_FUN_MODEL_DIR" ]]; then
+    echo "检测到应用内置 Fun-ASR Nano，跳过主模型下载。"
+  else
+    if ! "$RUNTIME_PYTHON" - "$FUN_TARGET" <<'PY'
+from modelscope import snapshot_download
+import sys
+import time
+
+try:
+    snapshot_download("FunAudioLLM/Fun-ASR-Nano-2512", local_dir=sys.argv[1])
+except Exception:
+    print("下载中断，正在重试（第 2/2 次）……已下载的部分支持续传。", file=sys.stderr)
+    time.sleep(2)
+    snapshot_download("FunAudioLLM/Fun-ASR-Nano-2512", local_dir=sys.argv[1])
+PY
+    then
+      download_failed_hint
+      exit 1
+    fi
+  fi
+  if ! "$RUNTIME_PYTHON" - "$MODEL_DIR/fsmn-vad" <<'PY'
+from modelscope import snapshot_download
+import sys
+import time
+
+try:
+    snapshot_download("iic/speech_fsmn_vad_zh-cn-16k-common-pytorch", local_dir=sys.argv[1])
+except Exception:
+    print("下载中断，正在重试（第 2/2 次）……已下载的部分支持续传。", file=sys.stderr)
+    time.sleep(2)
+    snapshot_download("iic/speech_fsmn_vad_zh-cn-16k-common-pytorch", local_dir=sys.argv[1])
+PY
+  then
+    download_failed_hint
+    exit 1
+  fi
+  validate_fun_models "$FUN_SOURCE" "$MODEL_DIR/fsmn-vad"
 fi
 
 echo "$ENGINE 模型与运行环境已安装完成。"
